@@ -62,6 +62,7 @@ typedef struct {
 	bool active;
 	sqlq_target targets[SQLQ_MAX_TARGETS];
 	int target_count;
+	bool all_mode;
 	char *probe_id;
 	char *result_path;
 } sqlq_config;
@@ -69,6 +70,7 @@ typedef struct {
 typedef struct {
 	char *sql;
 	size_t sql_len;
+	char *stack_text;
 
 	bool prepared_match;
 	bool selected;
@@ -317,6 +319,16 @@ static int sqlq_query_selected(const char *sql, size_t len, bool prepared_match,
 	int i;
 	bool has_origin = false;
 
+	if (cfg.all_mode) {
+		if (stack_match != NULL) {
+			*stack_match = false;
+		}
+		if (origin_match != NULL) {
+			*origin_match = false;
+		}
+		return 0;
+	}
+
 	for (i = 0; i < cfg.target_count; i++) {
 		if (cfg.targets[i].origin_sql != NULL) {
 			has_origin = true;
@@ -341,6 +353,31 @@ static int sqlq_query_selected(const char *sql, size_t len, bool prepared_match,
 	return sm;
 }
 
+/* Snapshot the userland call stack (file:line frames) for the "all" mode. */
+static char *sqlq_stack_text(int max_depth)
+{
+	char buf[4096];
+	size_t used = 0;
+	zend_execute_data *ex = EG(current_execute_data);
+	int n = 0;
+
+	buf[0] = '\0';
+	while (ex != NULL && n < max_depth && used + 1 < sizeof(buf)) {
+		if (ex->func != NULL && ex->func->type == ZEND_USER_FUNCTION && ex->opline != NULL) {
+			const char *file = ZSTR_VAL(ex->func->op_array.filename);
+			int wrote = snprintf(buf + used, sizeof(buf) - used, "%s%s:%u",
+				n > 0 ? "|" : "", file, (unsigned)ex->opline->lineno);
+			if (wrote <= 0) {
+				break;
+			}
+			used += (size_t)wrote;
+			n++;
+		}
+		ex = ex->prev_execute_data;
+	}
+	return *buf ? estrdup(buf) : NULL;
+}
+
 static void sqlq_ctx_free(sqlq_ctx *ctx)
 {
 	if (ctx == NULL) {
@@ -360,6 +397,9 @@ static void sqlq_ctx_free(sqlq_ctx *ctx)
 	}
 	if (ctx->sql != NULL) {
 		efree(ctx->sql);
+	}
+	if (ctx->stack_text != NULL) {
+		efree(ctx->stack_text);
 	}
 	efree(ctx);
 }
@@ -873,6 +913,10 @@ static bool sqlq_load_spec(const char *path)
 		zline = sqlq_array_find(&root, "line_number", sizeof("line_number") - 1);
 	}
 	ztargets = sqlq_array_find(&root, "targets", sizeof("targets") - 1);
+	{
+		zval *zall = sqlq_array_find(&root, "all", sizeof("all") - 1);
+		cfg.all_mode = zall != NULL && zend_is_true(zall);
+	}
 
 	if (ztargets != NULL && Z_TYPE_P(ztargets) == IS_ARRAY) {
 		zval *zitem;
@@ -916,7 +960,7 @@ static bool sqlq_load_spec(const char *path)
 			t->line = line;
 			t->file_real = sqlq_realpath_dup(t->file);
 		} ZEND_HASH_FOREACH_END();
-	} else {
+	} else if (!cfg.all_mode) {
 		if (zfile == NULL || Z_TYPE_P(zfile) != IS_STRING || Z_STRLEN_P(zfile) == 0) {
 			zval_ptr_dtor(&root);
 			return false;
@@ -932,7 +976,7 @@ static bool sqlq_load_spec(const char *path)
 			t->file_real = sqlq_realpath_dup(t->file);
 		}
 	}
-	if (cfg.target_count == 0) {
+	if (cfg.target_count == 0 && !cfg.all_mode) {
 		sqlq_reset_config();
 		zval_ptr_dtor(&root);
 		return false;
@@ -969,7 +1013,7 @@ static bool sqlq_begin_probe_request(void)
 	spec_path = emalloc(dir_len + strlen("/spec.json") + 1);
 	snprintf(spec_path, dir_len + strlen("/spec.json") + 1, "%s/spec.json", dir_path);
 
-	if (!sqlq_load_spec(spec_path) || cfg.target_count == 0) {
+	if (!sqlq_load_spec(spec_path) || (!cfg.all_mode && cfg.target_count == 0)) {
 		efree(id);
 		efree(base);
 		efree(dir_path);
@@ -1667,6 +1711,12 @@ static void sqlq_add_ctx_to_queries(zval *queries, sqlq_ctx *ctx, uint32_t call_
 	add_assoc_bool(&q, "matched_at_prepare", ctx->prepared_match);
 	add_assoc_bool(&q, "matched_at_origin", ctx->matched_at_origin);
 	add_assoc_bool(&q, "matched_at_fetch", ctx->matched_at_fetch);
+	if (cfg.all_mode) {
+		add_assoc_bool(&q, "all_mode", true);
+	}
+	if (ctx->stack_text != NULL) {
+		add_assoc_string(&q, "call_stack", ctx->stack_text);
+	}
 	add_assoc_long(&q, "row_count",
 		(zend_long)(ctx->has_meta_rows ? ctx->meta_rows : ctx->row_count));
 	add_assoc_bool(&q, "row_count_known", ctx->has_meta_rows || ctx->rows_init);
@@ -1861,6 +1911,7 @@ static enum_func_status sqlq_stmt_execute(MYSQLND_STMT *const s)
 	ctx->prepared_match = prepared_match;
 	ctx->selected = selected;
 	ctx->target_index = target_idx;
+	ctx->stack_text = cfg.all_mode ? sqlq_stack_text(8) : NULL;
 	ctx->query_stack_match = stack_match;
 	ctx->matched_at_origin = origin_match;
 	ctx->executed = true;
@@ -1919,6 +1970,7 @@ static enum_func_status sqlq_conn_query(MYSQLND_CONN_DATA *conn, const char *con
 	ctx->prepared_match = matched_by_prepare;
 	ctx->selected = selected;
 	ctx->target_index = target_idx;
+	ctx->stack_text = cfg.all_mode ? sqlq_stack_text(8) : NULL;
 	ctx->query_stack_match = stack_match;
 	ctx->matched_at_origin = origin_match;
 	ctx->executed = true;
