@@ -82,6 +82,8 @@ typedef struct {
 	double execute_ms;
 	double fetch_ms;
 	uint64_t row_count;
+	uint64_t meta_rows;
+	bool has_meta_rows;
 	uint64_t affected_rows;
 	uint64_t last_insert_id;
 	bool has_affected_rows;
@@ -462,6 +464,52 @@ static void sqlq_capture_current_row(sqlq_ctx *ctx, MYSQLND_RES *res)
 	}
 	add_next_index_zval(&ctx->rows, &row);
 	ctx->row_count++;
+}
+
+/* Record the row count even when the page never fetches a row (the classic
+ * `mysql_num_rows($recordset)` pattern).  The count is asked from mysqlnd
+ * after the result is stored, so it is a database fact. */
+static void sqlq_note_meta_rows(MYSQLND_RES *result, uint64_t rows)
+{
+	sqlq_ctx *ctx = NULL;
+
+	if (!sqlq_request_active || result == NULL) {
+		return;
+	}
+	if (result->stored_data != NULL && result->stored_data->stmt != NULL) {
+		ctx = zend_hash_index_find_ptr(&sqlq_stmt_current,
+			(zend_ulong)(uintptr_t)result->stored_data->stmt);
+	} else if (result->conn != NULL) {
+		ctx = zend_hash_index_find_ptr(&sqlq_conn_current,
+			(zend_ulong)(uintptr_t)result->conn);
+	}
+	if (ctx != NULL && ctx->selected && ctx->executed) {
+		ctx->meta_rows = rows;
+		ctx->has_meta_rows = true;
+	}
+}
+
+static uint64_t sqlq_res_num_rows(const MYSQLND_RES * const result)
+{
+	uint64_t rows = sqlq_orig_res_methods.num_rows(result);
+
+	sqlq_note_meta_rows((MYSQLND_RES *)result, rows);
+	return rows;
+}
+
+static uint64_t sqlq_stmt_num_rows(const MYSQLND_STMT * const stmt)
+{
+	uint64_t rows = sqlq_orig_stmt_methods.get_num_rows(stmt);
+
+	if (sqlq_request_active && stmt != NULL && stmt->data != NULL) {
+		sqlq_ctx *ctx = zend_hash_index_find_ptr(&sqlq_stmt_current,
+			(zend_ulong)(uintptr_t)stmt->data);
+		if (ctx != NULL && ctx->selected && ctx->executed) {
+			ctx->meta_rows = rows;
+			ctx->has_meta_rows = true;
+		}
+	}
+	return rows;
 }
 /* }}} */
 
@@ -1619,7 +1667,9 @@ static void sqlq_add_ctx_to_queries(zval *queries, sqlq_ctx *ctx, uint32_t call_
 	add_assoc_bool(&q, "matched_at_prepare", ctx->prepared_match);
 	add_assoc_bool(&q, "matched_at_origin", ctx->matched_at_origin);
 	add_assoc_bool(&q, "matched_at_fetch", ctx->matched_at_fetch);
-	add_assoc_long(&q, "row_count", (zend_long)ctx->row_count);
+	add_assoc_long(&q, "row_count",
+		(zend_long)(ctx->has_meta_rows ? ctx->meta_rows : ctx->row_count));
+	add_assoc_bool(&q, "row_count_known", ctx->has_meta_rows || ctx->rows_init);
 	if (ctx->has_affected_rows) {
 		add_assoc_long(&q, "affected_rows", (zend_long)ctx->affected_rows);
 	}
@@ -2055,6 +2105,7 @@ static PHP_MINIT_FUNCTION(sqlquery)
 		memcpy(&sqlq_our_stmt_methods, stmt_methods, sizeof(sqlq_our_stmt_methods));
 		sqlq_our_stmt_methods.prepare = sqlq_stmt_prepare;
 		sqlq_our_stmt_methods.execute = sqlq_stmt_execute;
+		sqlq_our_stmt_methods.get_num_rows = sqlq_stmt_num_rows;
 		mysqlnd_stmt_set_methods(&sqlq_our_stmt_methods);
 	}
 
@@ -2071,6 +2122,7 @@ static PHP_MINIT_FUNCTION(sqlquery)
 		memcpy(&sqlq_orig_res_methods, res_methods, sizeof(sqlq_orig_res_methods));
 		memcpy(&sqlq_our_res_methods, res_methods, sizeof(sqlq_our_res_methods));
 		sqlq_our_res_methods.fetch_row = sqlq_res_fetch_row;
+		sqlq_our_res_methods.num_rows = sqlq_res_num_rows;
 		mysqlnd_result_set_methods(&sqlq_our_res_methods);
 	}
 
